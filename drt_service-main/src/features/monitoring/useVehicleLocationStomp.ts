@@ -4,12 +4,10 @@ import { useEffect, useRef, useState } from "react";
 import { Client, type IMessage, type StompSubscription } from "@stomp/stompjs";
 import type { VehicleEventType, VehicleMarker } from "@/types/monitoring";
 
-// 서버에서 오는 eventType(start/end, 대소문자 무관) 정규화
+// 서버에서 오는 eventType(end, 대소문자 무관) 정규화 (운행 시작은 신규 차량 수신으로 추론)
 function normalizeEventType(raw: unknown): VehicleEventType | undefined {
     if (typeof raw !== "string") return undefined;
-    const lower = raw.trim().toLowerCase();
-    if (lower === "start" || lower === "end") return lower;
-    return undefined;
+    return raw.trim().toLowerCase() === "end" ? "end" : undefined;
 }
 
 export type StompConnectionStatus =

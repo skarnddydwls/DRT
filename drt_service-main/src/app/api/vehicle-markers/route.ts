@@ -21,11 +21,6 @@ export async function POST(request: NextRequest) {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const data: any[] = await response.json();
 
-    console.log(
-      "Vehicle marker backend response:",
-      JSON.stringify(data, null, 2)
-    );
-
     return NextResponse.json({ vehicles: data, total: data.length });
   } catch (error) {
     console.error("Vehicle marker API error:", error);

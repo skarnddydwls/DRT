@@ -21,17 +21,20 @@ import {
   VEHICLE_END_REMOVAL_DELAY_MS,
   buildVehicleGridRows,
   cancelVehicleAnimations,
-  clearVehicleEnded,
   clearVehicleStatusBadge,
   filterEndedSnapshotVehicles,
+  isEndedStaleDeltaVehicle,
+  isVehicleWaypointAnimating,
   markVehicleEnded,
   mergeVehicleMarkers,
   removeVehicleMarker,
   setVehicleStatusBadge,
   stopVehicleAnimation,
   syncVehicleMarkerFeatures,
+  type VehicleAnimationKind,
   type VehicleUpdateMode,
 } from "@/features/monitoring/vehicleMarkers";
+import { VehicleWaypointQueue } from "@/features/monitoring/vehicleWaypointQueue";
 import { Button } from "@/components/ui/button";
 import Grid from "@/components/Grid";
 import type { ColDef } from "ag-grid-community";
@@ -90,6 +93,12 @@ export default function MonitoringPage() {
   const routeNamesRef = useRef<Record<string, string>>({});
   const routeIdsRef = useRef<Record<string, string>>({});
   const latestVehiclesRef = useRef<Record<string, VehicleMarker>>({});
+  // 최초 REST 스냅샷 로드 완료 여부 (완료 전 선도착 STOMP 차량의 [운행 시작] 오탐지 방지)
+  const hasLoadedInitialSnapshotRef = useRef(false);
+  // 종료(end) 수신 후 3초 제거 유예 중인 차량 ID 집합
+  const endingVehicleIdsRef = useRef<Set<string>>(new Set());
+  // 차량별 STOMP 웨이포인트 FIFO 큐 (재생 여부는 지도 마커의 animation_frame/animation_kind를 단일 진실 공급원으로 사용)
+  const waypointQueueRef = useRef<VehicleWaypointQueue>(new VehicleWaypointQueue());
   const gridRef = useRef(null);
   const [gridRows, setGridRows] = useState<Record<string, unknown>[]>([]);
   const [routeOptions, setRouteOptions] = useState<{ key: string; routeId: string; vehicleId: string; name: string }[]>([]);
@@ -132,6 +141,7 @@ export default function MonitoringPage() {
 
         const removeTimer = setTimeout(() => {
           noticeTimersRef.current.delete(removeTimer);
+          endingVehicleIdsRef.current.delete(vehicle.vehicle_id);
           if (!vehicleSourceRef.current) return;
           const nextVehicles = removeVehicleMarker(
             vehicleSourceRef.current,
@@ -408,28 +418,44 @@ export default function MonitoringPage() {
   const applyVehicleMarkers = useCallback(
     (
       vehicles: VehicleMarker[],
-      options: { mode?: VehicleUpdateMode; moveDurationMs?: number } = {}
-    ) => {
+      options: {
+        mode?: VehicleUpdateMode;
+        moveDurationMs?: number;
+        easing?: "smoothstep" | "linear";
+        animationKind?: VehicleAnimationKind;
+        onVehicleAnimationComplete?: (vehicleId: string) => void;
+      } = {}
+    ): number => {
       const vehicleSource = vehicleSourceRef.current;
       const map = mapRef.current;
       if (!vehicleSource || !map) {
         console.warn("vehicleSource or map is not ready");
-        return;
+        return 0;
       }
 
       const mode = options.mode ?? "snapshot";
       const moveDurationMs = options.moveDurationMs ?? VEHICLE_MOVE_DURATION_MS;
+      const previousVehicles = latestVehiclesRef.current;
       const { nextVehicles, updatedVehicles } = mergeVehicleMarkers(
-        latestVehiclesRef.current,
+        previousVehicles,
         vehicles,
         mode
       );
+
+      // 스냅샷에서 사라진 차량(end 유실 등)은 잔여 웨이포인트 큐도 함께 정리
+      if (mode === "snapshot") {
+        for (const vehicleId of Object.keys(previousVehicles)) {
+          if (!(vehicleId in nextVehicles)) {
+            waypointQueueRef.current.clearVehicle(vehicleId);
+          }
+        }
+      }
 
       // STOMP(delta)로 신규 차량이 처음 등장하거나 노선이 바뀌면 활성 노선을 1회 재조회
       const hasNewOrChangedRoute =
         mode === "delta" &&
         updatedVehicles.some((vehicle) => {
-          const prev = latestVehiclesRef.current[vehicle.vehicle_id];
+          const prev = previousVehicles[vehicle.vehicle_id];
           return !prev || Boolean(vehicle.route_id && vehicle.route_id !== prev.route_id);
         });
 
@@ -445,14 +471,85 @@ export default function MonitoringPage() {
       syncVehicleMarkerFeatures(vehicleSource, updatedVehicles, {
         mode,
         moveDurationMs,
+        easing: options.easing,
+        animationKind: options.animationKind,
+        onVehicleAnimationComplete: options.onVehicleAnimationComplete,
       });
 
       if (hasNewOrChangedRoute) {
         void loadActiveRouteNodes();
       }
+
+      return updatedVehicles.length;
     },
     [loadActiveRouteNodes]
   );
+
+  const playNextWaypointRef = useRef<(vehicleId: string) => void>(() => { });
+
+  const playNextWaypoint = useCallback(
+    (vehicleId: string) => {
+      if (!vehicleSourceRef.current || !mapRef.current) {
+        return;
+      }
+
+      while (true) {
+        const next = waypointQueueRef.current.dequeue(vehicleId);
+        if (!next) {
+          return;
+        }
+        if (!vehicleCoordinates(next.vehicle)) {
+          continue;
+        }
+        const appliedCount = applyVehicleMarkers([next.vehicle], {
+          mode: "delta",
+          moveDurationMs: next.durationMs,
+          easing: "linear",
+          animationKind: "waypoint",
+          onVehicleAnimationComplete: (completedVehicleId) => {
+            playNextWaypointRef.current(completedVehicleId);
+          },
+        });
+        if (appliedCount === 0) {
+          continue;
+        }
+        return;
+      }
+    },
+    [applyVehicleMarkers]
+  );
+
+  useEffect(() => {
+    playNextWaypointRef.current = playNextWaypoint;
+  }, [playNextWaypoint]);
+
+  // 백그라운드 탭 복귀 시 쌓인 과거 큐를 최신 1건으로 즉시 스냅 & 언마운트 시 큐 정리
+  useEffect(() => {
+    const waypointQueue = waypointQueueRef.current;
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState !== "visible") return;
+      const latestToSnap = waypointQueue.collapseToLatest();
+      if (latestToSnap.length === 0) return;
+
+      for (const vehicle of latestToSnap) {
+        if (vehicleSourceRef.current) {
+          stopVehicleAnimation(vehicleSourceRef.current, vehicle.vehicle_id);
+        }
+      }
+      applyVehicleMarkers(latestToSnap, {
+        mode: "delta",
+        moveDurationMs: 0,
+        animationKind: "snapshot",
+      });
+    };
+
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      waypointQueue.clearAll();
+    };
+  }, [applyVehicleMarkers]);
 
   // 버스 마커 초기 스냅샷 조회 (추후 STOMP 연결/재연결 시 초기 동기화용으로 유지)
   const loadVehicleMarkers = useCallback(async () => {
@@ -462,6 +559,8 @@ export default function MonitoringPage() {
       applyVehicleMarkers(activeSnapshot, { mode: "snapshot" });
     } catch (error) {
       console.error("Failed to load vehicle markers:", error);
+    } finally {
+      hasLoadedInitialSnapshotRef.current = true;
     }
   }, [applyVehicleMarkers]);
 
@@ -470,27 +569,54 @@ export default function MonitoringPage() {
       const activeVehicles: VehicleMarker[] = [];
       const startedVehicles: VehicleMarker[] = [];
       const endedVehicles: VehicleMarker[] = [];
+      const seenNewVehicleIds = new Set<string>();
 
       vehicles.forEach((vehicle) => {
-        if (vehicle.eventType === "start") {
-          clearVehicleEnded(vehicle.vehicle_id);
-          startedVehicles.push(vehicle);
-          activeVehicles.push(vehicle);
-        } else if (vehicle.eventType === "end") {
+        if (vehicle.eventType === "end") {
+          // 종료 시 미재생 과거 좌표 큐를 즉시 비워 종료 배지 해제/부활 방지
+          waypointQueueRef.current.clearVehicle(vehicle.vehicle_id);
           const lastKnownOperDtm =
             latestVehiclesRef.current[vehicle.vehicle_id]?.oper_dtm ?? 0;
           markVehicleEnded(
             vehicle.vehicle_id,
             Math.max(Number(vehicle.oper_dtm) || 0, Number(lastKnownOperDtm) || 0)
           );
+          endingVehicleIdsRef.current.add(vehicle.vehicle_id);
           endedVehicles.push(vehicle);
-        } else {
-          activeVehicles.push(vehicle);
+          return;
         }
+
+        // 종료 처리된 차량의 지연(과거) 패킷은 드롭해 좀비 부활 차단
+        if (isEndedStaleDeltaVehicle(vehicle.vehicle_id, vehicle.oper_dtm)) {
+          return;
+        }
+
+        const wasEnding = endingVehicleIdsRef.current.delete(vehicle.vehicle_id);
+        const isNewVehicle =
+          (!latestVehiclesRef.current[vehicle.vehicle_id] || wasEnding) &&
+          !seenNewVehicleIds.has(vehicle.vehicle_id);
+
+        if (hasLoadedInitialSnapshotRef.current && isNewVehicle) {
+          seenNewVehicleIds.add(vehicle.vehicle_id);
+          startedVehicles.push(vehicle);
+        }
+
+        activeVehicles.push(vehicle);
       });
 
       if (activeVehicles.length > 0) {
-        applyVehicleMarkers(activeVehicles, { mode: "delta" });
+        const queuedVehicleIds = waypointQueueRef.current.enqueue(
+          activeVehicles,
+          latestVehiclesRef.current
+        );
+        for (const vehicleId of queuedVehicleIds) {
+          if (
+            vehicleSourceRef.current &&
+            !isVehicleWaypointAnimating(vehicleSourceRef.current, vehicleId)
+          ) {
+            playNextWaypoint(vehicleId);
+          }
+        }
       }
 
       // 신규 차량 Feature가 먼저 생성된 뒤 상단 알림과 버스 위 "운행 시작" 배지를 동시에 표시
@@ -503,7 +629,7 @@ export default function MonitoringPage() {
         pushOperationNotice("end", vehicle);
       });
     },
-    [applyVehicleMarkers, pushOperationNotice]
+    [playNextWaypoint, pushOperationNotice]
   );
 
   const { status: stompStatus } = useVehicleLocationStomp({
@@ -801,8 +927,8 @@ export default function MonitoringPage() {
                     <div
                       key={notice.id}
                       className={`flex items-center gap-2.5 rounded-xl border px-4 py-2.5 text-sm font-semibold shadow-lg backdrop-blur-sm ${notice.type === "start"
-                          ? "border-emerald-300 bg-emerald-50/95 text-emerald-800"
-                          : "border-rose-300 bg-rose-50/95 text-rose-800"
+                        ? "border-emerald-300 bg-emerald-50/95 text-emerald-800"
+                        : "border-rose-300 bg-rose-50/95 text-rose-800"
                         }`}
                     >
                       <span

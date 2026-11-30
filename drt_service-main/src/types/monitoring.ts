@@ -23,7 +23,8 @@ export interface RouteNodeResponse {
   total: number;
 }
 
-export type VehicleEventType = "start" | "end";
+// 서버에서 명시적으로 내려오는 차량 이벤트 (운행 시작은 신규 차량 수신으로 추론)
+export type VehicleEventType = "end";
 
 export interface VehicleMarker {
   eventType?: VehicleEventType;

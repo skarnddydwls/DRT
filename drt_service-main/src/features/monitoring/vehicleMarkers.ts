@@ -12,6 +12,9 @@ import type { VehicleMarker } from "@/types/monitoring";
 // 차량 갱신 모드 (snapshot: 전체 교체, delta: 부분 갱신)
 export type VehicleUpdateMode = "snapshot" | "delta";
 
+// 차량 이동 애니메이션 종류 (waypoint: 큐 기반 연속 보간, snapshot: 스냅샷/즉시 스냅)
+export type VehicleAnimationKind = "snapshot" | "waypoint";
+
 // 차량 마커 위 상태 배지 종류
 export type VehicleStatusBadgeVariant = "start" | "end";
 
@@ -28,6 +31,8 @@ const ENDED_WATERMARK_TTL_MS = 15 * 60 * 1000;
 
 type EndedVehicleWatermark = {
   endedAt: number;
+  // 종료 시점의 oper_dtm (STOMP 지연 패킷에 의한 좀비 부활 차단용)
+  endedOperDtm: number | null;
   // 최초 REST 스냅샷에서 관측한 DB 기준 oper_dtm (DB-브라우저 Clock Skew 제거용)
   suppressedOperDtm: number | null;
 };
@@ -46,11 +51,15 @@ function readEndedVehicleWatermarks(): Record<string, EndedVehicleWatermark> {
     for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
       if (typeof value === "number" && Number.isFinite(value)) {
         if (now - value <= ENDED_WATERMARK_TTL_MS) {
-          result[key] = { endedAt: value, suppressedOperDtm: null };
+          result[key] = { endedAt: value, endedOperDtm: null, suppressedOperDtm: null };
         }
       } else if (value && typeof value === "object" && !Array.isArray(value)) {
         const record = value as Record<string, unknown>;
         const endedAt = Number(record.endedAt);
+        const endedOperDtm =
+          record.endedOperDtm == null
+            ? null
+            : Number(record.endedOperDtm);
         const suppressed =
           record.suppressedOperDtm == null
             ? null
@@ -58,9 +67,10 @@ function readEndedVehicleWatermarks(): Record<string, EndedVehicleWatermark> {
         if (
           Number.isFinite(endedAt) &&
           now - endedAt <= ENDED_WATERMARK_TTL_MS &&
+          (endedOperDtm === null || Number.isFinite(endedOperDtm)) &&
           (suppressed === null || Number.isFinite(suppressed))
         ) {
-          result[key] = { endedAt, suppressedOperDtm: suppressed };
+          result[key] = { endedAt, endedOperDtm, suppressedOperDtm: suppressed };
         }
       }
     }
@@ -90,21 +100,54 @@ function writeEndedVehicleWatermarks(
 
 // 운행 종료(end) 수신 워터마크 기록
 export function markVehicleEnded(vehicleId: string, operDtm?: number): void {
-  void operDtm;
   const watermarks = readEndedVehicleWatermarks();
+  const normalizedOperDtm =
+    typeof operDtm === "number" && Number.isFinite(operDtm) && operDtm > 0
+      ? operDtm
+      : null;
   watermarks[vehicleId] = {
     endedAt: Date.now(),
+    endedOperDtm: normalizedOperDtm,
     suppressedOperDtm: null,
   };
   writeEndedVehicleWatermarks(watermarks);
 }
 
-// 운행 재시작(start) 시 종료 워터마크 해제
+// 운행 재시작 시 종료 워터마크 해제
 export function clearVehicleEnded(vehicleId: string): void {
   const watermarks = readEndedVehicleWatermarks();
   if (!(vehicleId in watermarks)) return;
   delete watermarks[vehicleId];
   writeEndedVehicleWatermarks(watermarks);
+}
+
+// STOMP 델타 패킷이 종료 처리된 차량의 지연(과거) 패킷인지 판별 (진짜 신규 운행이면 워터마크 자동 해제)
+export function isEndedStaleDeltaVehicle(
+  vehicleId: string,
+  operDtm?: number
+): boolean {
+  const watermarks = readEndedVehicleWatermarks();
+  const entry = watermarks[vehicleId];
+  if (!entry) return false;
+
+  const incomingOperDtm = Number(operDtm);
+  if (entry.endedOperDtm !== null) {
+    if (Number.isFinite(incomingOperDtm) && incomingOperDtm > entry.endedOperDtm) {
+      delete watermarks[vehicleId];
+      writeEndedVehicleWatermarks(watermarks);
+      return false;
+    }
+    return true;
+  }
+
+  // 종료 시점에 유효한 oper_dtm이 없었던 경우 짧은 유예 시간(3초) 내 잔류 패킷만 차단
+  if (Date.now() - entry.endedAt <= VEHICLE_END_REMOVAL_DELAY_MS) {
+    return true;
+  }
+
+  delete watermarks[vehicleId];
+  writeEndedVehicleWatermarks(watermarks);
+  return false;
 }
 
 // REST 스냅샷 응답에서 이미 종료 처리된 과거 로그 제외 (DB 자체 oper_dtm 기준으로 비교해 Clock Skew 무관)
@@ -170,9 +213,16 @@ export function mergeVehicleMarkers(
   }, {} as Record<string, VehicleMarker>);
 
   if (mode === "snapshot") {
+    // REST 스냅샷 응답이 STOMP 델타보다 늦게 도착해도 더 최신 oper_dtm을 덮어쓰지 않음
+    const nextVehicles: Record<string, VehicleMarker> = {};
+    Object.entries(latestIncoming).forEach(([vehicleId, vehicle]) => {
+      const existing = current[vehicleId];
+      nextVehicles[vehicleId] =
+        existing && existing.oper_dtm > vehicle.oper_dtm ? existing : vehicle;
+    });
     return {
-      nextVehicles: latestIncoming,
-      updatedVehicles: Object.values(latestIncoming),
+      nextVehicles,
+      updatedVehicles: Object.values(nextVehicles),
     };
   }
 
@@ -212,6 +262,7 @@ export function cancelVehicleAnimations(vehicleSource: VectorSource): void {
       cancelAnimationFrame(animationFrame);
       feature.unset("animation_frame", true);
     }
+    feature.unset("animation_kind", true);
   });
 }
 
@@ -227,8 +278,22 @@ export function stopVehicleAnimation(
         cancelAnimationFrame(animationFrame);
         feature.unset("animation_frame", true);
       }
+      feature.unset("animation_kind", true);
     }
   });
+}
+
+// 특정 차량 마커가 현재 웨이포인트 보간 애니메이션을 재생 중인지 확인 (Single Source of Truth)
+export function isVehicleWaypointAnimating(
+  vehicleSource: VectorSource,
+  vehicleId: string
+): boolean {
+  return vehicleSource.getFeatures().some(
+    (feature) =>
+      String(feature.get("vehicle_id")) === vehicleId &&
+      feature.get("animation_frame") != null &&
+      feature.get("animation_kind") === "waypoint"
+  );
 }
 
 // 운행 종료(end)된 차량의 마커·애니메이션·상태를 지도와 맵에서 제거
@@ -303,6 +368,9 @@ export function clearVehicleStatusBadge(
   });
 }
 
+// 모니터링 지도 위 버스 아이콘 크기 배율
+const VEHICLE_ICON_SCALE = 0.22;
+
 // 기존 마커 Icon 재사용 (이미지 src가 달라질 때만 새로 생성)
 function getOrCreateVehicleIcon(
   feature: Feature,
@@ -316,7 +384,7 @@ function getOrCreateVehicleIcon(
 
   const vehicleIcon = new Icon({
     src: iconSrc,
-    scale: 0.3,
+    scale: VEHICLE_ICON_SCALE,
     rotation: initialRotationRad,
     anchor: [0.5, 0.5],
   });
@@ -331,9 +399,18 @@ export function syncVehicleMarkerFeatures(
   options: {
     mode: VehicleUpdateMode;
     moveDurationMs: number;
+    easing?: "smoothstep" | "linear";
+    animationKind?: VehicleAnimationKind;
+    onVehicleAnimationComplete?: (vehicleId: string) => void;
   }
 ): void {
-  const { mode, moveDurationMs } = options;
+  const {
+    mode,
+    moveDurationMs,
+    easing = "smoothstep",
+    animationKind = mode === "snapshot" ? "snapshot" : "waypoint",
+    onVehicleAnimationComplete,
+  } = options;
   const existingFeatures = vehicleSource.getFeatures();
   const existingFeaturesById = Object.fromEntries(
     existingFeatures.map((feature) => [String(feature.get("vehicle_id")), feature])
@@ -345,8 +422,20 @@ export function syncVehicleMarkerFeatures(
     if (!location) return;
 
     renderedVehicleIds.add(vehicle.vehicle_id);
-    const coord = fromLonLat(location);
     const existingFeature = existingFeaturesById[vehicle.vehicle_id];
+
+    // 이미 최신(또는 동일) oper_dtm으로 웨이포인트 보간 주행 중인 차량은 스냅샷이 rAF를 끊지 않도록 보호
+    if (
+      mode === "snapshot" &&
+      existingFeature &&
+      existingFeature.get("animation_frame") != null &&
+      existingFeature.get("animation_kind") === "waypoint" &&
+      Number(existingFeature.get("oper_dtm")) >= Number(vehicle.oper_dtm)
+    ) {
+      return;
+    }
+
+    const coord = fromLonLat(location);
     const feature = existingFeature ?? new Feature();
     const previousGeometry = feature.getGeometry();
     const previousCoord =
@@ -375,7 +464,9 @@ export function syncVehicleMarkerFeatures(
       | undefined;
     if (previousAnimationFrame != null) {
       cancelAnimationFrame(previousAnimationFrame);
+      feature.unset("animation_frame", true);
     }
+    feature.unset("animation_kind", true);
 
     // 지연 삭제 대기 중인 "운행 종료" 배지가 있는 차량에 새 위치가 들어오면 종료 상태 해제
     if (feature.get("status_badge_variant") === "end") {
@@ -385,12 +476,17 @@ export function syncVehicleMarkerFeatures(
     }
 
     // 이전 좌표가 있으면 부드럽게 이동 보간, 없으면 즉시 배치
+    let completedImmediately = false;
     if (previousCoord && moveDurationMs > 0) {
       const geometry = previousGeometry as Point;
       const startedAt = performance.now();
+      feature.set("animation_kind", animationKind, true);
       const animate = (now: number) => {
         const progress = Math.min((now - startedAt) / moveDurationMs, 1);
-        const eased = progress * progress * (3 - 2 * progress);
+        const eased =
+          easing === "linear"
+            ? progress
+            : progress * progress * (3 - 2 * progress);
         geometry.setCoordinates([
           previousCoord[0] + (coord[0] - previousCoord[0]) * eased,
           previousCoord[1] + (coord[1] - previousCoord[1]) * eased,
@@ -407,6 +503,8 @@ export function syncVehicleMarkerFeatures(
           );
         } else {
           feature.unset("animation_frame", true);
+          feature.unset("animation_kind", true);
+          onVehicleAnimationComplete?.(vehicle.vehicle_id);
         }
       };
       feature.set("animation_frame", requestAnimationFrame(animate), true);
@@ -418,6 +516,7 @@ export function syncVehicleMarkerFeatures(
       }
       vehicleIcon.setRotation((targetHeading * Math.PI) / 180);
       feature.set("display_heading", targetHeading, true);
+      completedImmediately = true;
     }
 
     // 툴팁·클릭 이벤트에서 사용할 차량 메타데이터 갱신
@@ -432,6 +531,10 @@ export function syncVehicleMarkerFeatures(
 
     if (!existingFeature) {
       vehicleSource.addFeature(feature);
+    }
+
+    if (completedImmediately && onVehicleAnimationComplete) {
+      queueMicrotask(() => onVehicleAnimationComplete(vehicle.vehicle_id));
     }
   });
 
