@@ -2,12 +2,94 @@
 
 import { useEffect, useRef, useState } from "react";
 import { Client, type IMessage, type StompSubscription } from "@stomp/stompjs";
+import { z } from "zod";
 import type { VehicleEventType, VehicleMarker } from "@/types/monitoring";
 
 // 서버에서 오는 eventType(end, 대소문자 무관) 정규화 (운행 시작은 신규 차량 수신으로 추론)
 function normalizeEventType(raw: unknown): VehicleEventType | undefined {
     if (typeof raw !== "string") return undefined;
     return raw.trim().toLowerCase() === "end" ? "end" : undefined;
+}
+
+// 숫자 또는 숫자 문자열을 유한 number로 정규화 (null/빈 문자열은 undefined 처리해 0 오변환 방지)
+function parseFiniteNumber(raw: unknown): number | undefined {
+    if (raw == null) return undefined;
+    if (typeof raw === "string" && raw.trim() === "") return undefined;
+    const num = Number(raw);
+    return Number.isFinite(num) ? num : undefined;
+}
+
+const optionalFiniteNumber = z.preprocess(
+    (val) => (val == null || (typeof val === "string" && val.trim() === "") ? undefined : parseFiniteNumber(val) ?? val),
+    z.number().finite().optional()
+);
+
+const rawVehicleLocationSchema = z
+    .object({
+        vehicle_id: z.preprocess(
+            (val) => (typeof val === "number" ? String(val) : val),
+            z.string().trim().min(1)
+        ),
+        vehicle_no: z.string().nullish(),
+        route_id: z.string().nullish(),
+        route_nm: z.string().nullish(),
+        gps_x: optionalFiniteNumber,
+        gps_y: optionalFiniteNumber,
+        oper_dtm: optionalFiniteNumber,
+        heading: optionalFiniteNumber,
+        speed: optionalFiniteNumber,
+        eventType: z.unknown().optional(),
+        event_type: z.unknown().optional(),
+    })
+    .superRefine((data, ctx) => {
+        const eventType = normalizeEventType(data.eventType ?? data.event_type);
+        if (eventType === "end") return;
+
+        if (data.gps_x === undefined || Math.abs(data.gps_x) > 180) {
+            ctx.addIssue({ code: "custom", path: ["gps_x"], message: "Invalid longitude" });
+        }
+        if (data.gps_y === undefined || Math.abs(data.gps_y) > 90) {
+            ctx.addIssue({ code: "custom", path: ["gps_y"], message: "Invalid latitude" });
+        }
+        if (data.oper_dtm === undefined) {
+            ctx.addIssue({ code: "custom", path: ["oper_dtm"], message: "Invalid oper_dtm" });
+        }
+    })
+    .transform((data): VehicleMarker => {
+        const eventType = normalizeEventType(data.eventType ?? data.event_type);
+        return {
+            ...(eventType ? { eventType } : {}),
+            ...(data.route_id ? { route_id: data.route_id } : {}),
+            ...(data.route_nm !== undefined ? { route_nm: data.route_nm } : {}),
+            vehicle_id: data.vehicle_id,
+            vehicle_no: data.vehicle_no ?? "",
+            gps_x: data.gps_x ?? 0,
+            gps_y: data.gps_y ?? 0,
+            oper_dtm: data.oper_dtm ?? 0,
+            heading: data.heading ?? 0,
+            speed: data.speed ?? 0,
+        };
+    });
+
+/**
+ * STOMP 메시지 본문(단일 JSON 객체 또는 JSON 배열)을 검증·정규화해 VehicleMarker[]로 반환합니다.
+ * 배치 중 일부 항목이 오염되어도 유효한 항목은 드롭하지 않고 격리 처리합니다.
+ */
+export function parseVehicleLocationMessage(body: string): VehicleMarker[] {
+    const parsed: unknown = JSON.parse(body);
+    const rawList: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
+    const vehicles: VehicleMarker[] = [];
+
+    for (const item of rawList) {
+        const result = rawVehicleLocationSchema.safeParse(item);
+        if (result.success) {
+            vehicles.push(result.data);
+        } else if (process.env.NODE_ENV !== "production") {
+            console.warn("[STOMP] Dropped invalid vehicle payload item:", result.error.issues);
+        }
+    }
+
+    return vehicles;
 }
 
 export type StompConnectionStatus =
@@ -71,16 +153,10 @@ export function useVehicleLocationStomp({
                 subscription = client.subscribe(topic, (message: IMessage) => {
                     if (!active) return;
                     try {
-                        const parsed: unknown = JSON.parse(message.body);
-                        // TODO: 백엔드 스펙 확정 후 Zod 스키마 검증/정규화로 교체
-                        const rawList = (
-                            Array.isArray(parsed) ? parsed : [parsed]
-                        ) as Array<VehicleMarker & { event_type?: unknown }>;
-                        const vehicles: VehicleMarker[] = rawList.map((item) => ({
-                            ...item,
-                            eventType: normalizeEventType(item.eventType ?? item.event_type),
-                        }));
-                        onVehiclesRef.current(vehicles);
+                        const vehicles = parseVehicleLocationMessage(message.body);
+                        if (vehicles.length > 0) {
+                            onVehiclesRef.current(vehicles);
+                        }
                     } catch (error) {
                         console.error("[STOMP] Failed to parse vehicle message:", error);
                     }
