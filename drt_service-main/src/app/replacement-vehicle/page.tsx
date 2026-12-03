@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useState, useRef } from "react";
 import ActiveVehicleTable from "@/features/replacement-vehicle/components/ActiveVehicleTable";
 import StandbyVehicleList from "@/features/replacement-vehicle/components/StandVehicleList";
 import ReplacementActionForm from "@/features/replacement-vehicle/components/ReplacementActionForm";
@@ -22,6 +22,7 @@ export default function ReplacementControlPage() {
   const [selectedOrigin, setSelectedOrigin] = useState<ActiveVehicle | null>(null);
   const [selectedTarget, setSelectedTarget] = useState<StandbyVehicle | null>(null);
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef=useRef(false);
   const selectableStandbyVehicles = standbyVehicles.filter(vehicle => vehicle.id !== selectedOrigin?.id);
 
   // 마운트 시 차량 데이터 조회
@@ -53,19 +54,21 @@ export default function ReplacementControlPage() {
   }, []);
 
   const handleExecute = async (payload: ReplacementExecutePayload) => {
+    if(submittingRef.current)return;
     if (
       !confirm(
-        `[대차 실행 확인]\n\n• 원차량: ${selectedOrigin?.plate}\n• 대체 투입: ${selectedTarget?.plate}\n\n즉시 배차를 인계하시겠습니까?`
+        `[대차 실행 확인]\n\n• 원차량: ${selectedOrigin?.plate}\n• 대체 투입: ${selectedTarget?.plate}\n\n대차 정보와 이력을 등록하시겠습니까? (배차·차량 배정은 변경되지 않습니다.)`
       )
     ) {
       return;
     }
 
+    submittingRef.current=true;
     setSubmitting(true);
     try {
-      const res = await executeReplacement(payload);
+      const res = await executeReplacement({ ...payload, requestId: crypto.randomUUID() });
       if (res.success) {
-        alert("대차가 성공적으로 실행되었습니다.");
+        alert("대차 정보와 이력이 등록되었습니다.");
         handleReset();
         // 대차 후 최신 차량 목록 갱신
         const refreshed = await getReplacementVehicleData();
@@ -76,8 +79,9 @@ export default function ReplacementControlPage() {
       }
     } catch (e) {
       console.error("대차 실행 에러:", e);
-      alert("대차 처리 중 오류가 발생했습니다.");
+      alert(e instanceof Error?e.message:"대차 처리 중 오류가 발생했습니다.");
     } finally {
+      submittingRef.current=false;
       setSubmitting(false);
     }
   };
@@ -94,7 +98,7 @@ export default function ReplacementControlPage() {
         <div>
           <h1 className="text-[28px] font-bold tracking-tight">대차 관리</h1>
           <p className="mt-1 text-sm text-gray-500">
-            운행 중이거나 차량 상태가 정상인 원차량을 선택해 대차 처리합니다.
+            원차량과 대체 차량을 선택해 대차 정보와 이력을 등록합니다.
           </p>
         </div>
 

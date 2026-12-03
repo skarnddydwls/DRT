@@ -23,21 +23,25 @@ export default function ReplacementHistoryPage() {
   );
   const [allRows, setAllRows] = useState<ReplacementVehicleRow[]>([]);
   const [loading, setLoading] = useState(false);
+  const [error,setError]=useState("");
+  const requestVersion=useRef(0);
 
   const columnDefs = useMemo(() => replacementVehicleColumnDefs, []);
 
   const fetchData = useCallback(async (searchFilters: ReplacementVehicleFilters) => {
+      const version=++requestVersion.current;
       setLoading(true);
+      setError("");
   
       try {
         const rows = await getReplacementVehicleHistoryList(searchFilters);
-        setAllRows(rows);
+        if(version===requestVersion.current)setAllRows(rows);
       }
       catch (error) {
-        console.error("Error fetching replacement vehicle data:", error);
+        if(version===requestVersion.current){setAllRows([]);setError(error instanceof Error?error.message:"대차 이력을 불러오지 못했습니다.");}
       }
       finally {
-        setLoading(false);
+        if(version===requestVersion.current)setLoading(false);
       }
     }, []);
 
@@ -47,6 +51,7 @@ export default function ReplacementHistoryPage() {
 
     const handleSearch = (newFilters: ReplacementVehicleFilters) => {
       setFilters(newFilters);
+      void fetchData(newFilters);
     };
 
     const rowData = useMemo(() => {
@@ -68,6 +73,7 @@ export default function ReplacementHistoryPage() {
 
       <div className="rounded-xl border bg-white p-6 shadow-sm">
         <GridCsvButton gridRef={gridRef} fileName="대차이력" disabled={loading || rowData.length === 0} />
+        {error&&<p role="alert" className="my-3 text-sm text-red-600">{error}</p>}
         <FilterForm<ReplacementVehicleFilters>
           fields={replacementVehicleFields}
           defaultValues={defaultReplacementFields}
@@ -88,10 +94,11 @@ export default function ReplacementHistoryPage() {
             columnDefs={columnDefs}
             gridRef={gridRef}
             gridOptions={{
-              onGridReady: (params: any) => {
+              localeText:{noRowsToShow:"조회된 대차 이력이 없습니다."},
+              onGridReady: (params) => {
                 params.api?.sizeColumnsToFit();
               },
-              onGridSizeChanged: (params: any) => {
+              onGridSizeChanged: (params) => {
                 params.api?.sizeColumnsToFit();
               },
             }}

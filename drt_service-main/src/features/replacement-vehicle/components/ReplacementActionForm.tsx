@@ -64,7 +64,7 @@ export default function ReplacementActionForm({
       <div className="mb-5 flex items-center justify-between border-b border-gray-100 pb-3">
         <div className="flex items-center gap-2">
           <h2 className="text-base font-bold text-[#222222]">
-            대차 사유 입력 및 승인
+            대차 사유 입력 및 등록
           </h2>
         </div>
         <span className="text-xs text-gray-400">
@@ -137,6 +137,7 @@ export default function ReplacementActionForm({
               상세 경위 및 인계 메모
             </label>
             <textarea
+              maxLength={2000}
               value={memo}
               onChange={(e) => setMemo(e.target.value)}
               placeholder="상세 경위나 인계 특이사항을 입력하세요 (예: 직포항 부근 타이어 펑크로 인하여 즉시 대차 요청함)"
@@ -159,7 +160,7 @@ export default function ReplacementActionForm({
             disabled={submitting}
             className="h-[48px] flex-1 rounded-[12px] bg-[#222222] px-6 text-sm font-bold text-white hover:bg-black transition-colors shadow-sm disabled:bg-gray-400"
           >
-            {submitting ? "처리 중..." : "대차 명령 실행"}
+            {submitting ? "처리 중..." : "대차 등록"}
           </button>
         </div>
       </form>

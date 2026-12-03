@@ -30,17 +30,14 @@ export interface ReplacementExecuteResponse {
 export async function getReplacementVehicleHistoryList(
   filters: ReplacementVehicleFilters
 ): Promise<ReplacementVehicleRow[]> {
-  const data = await post<{
-    replacements?: Array<Record<string, unknown>>;
-  }>("/api/replacement-vehicle/history", {
-    filters,
-  });
-
-  return (data.replacements ?? []).map((item) => ({
+  const response=await fetch("/api/replacement-vehicle/history",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({filters})});
+  const data=await response.json().catch(()=>null);
+  if(!response.ok||!Array.isArray(data?.replacements))throw new Error(data?.error||"대차 이력을 불러오지 못했습니다.");
+  return (data.replacements as Record<string,unknown>[]).map((item) => ({
     replace_dtm: String(item.replacement_date ?? ""),
     origin_vehicle_id: String(item.origin_vehicle_id ?? ""),
     replace_vehicle_id: String(item.replace_vehicle_id ?? ""),
-    status: String(item.replacement_status ?? ""),
+    status: String(item.replacement_status ?? "-"),
     reason: String(item.replacement_reason ?? ""),
   }));
 }

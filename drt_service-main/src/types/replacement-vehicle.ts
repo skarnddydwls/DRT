@@ -21,6 +21,7 @@ export interface StandbyVehicle {
 
 // 최종 대차 실행 폼 데이터
 export interface ReplacementExecutePayload {
+  requestId?: string;
   originVehicleId: string;
   replaceVehicleId: string;
   reason: string;
