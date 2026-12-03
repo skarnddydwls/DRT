@@ -47,13 +47,13 @@ export class LineString extends Observable {
   }
 }
 export class Stroke {
-  constructor(public options: { color: string; width: number }) {}
+  constructor(public options: { color: string; width: number }) { }
 }
 export class Fill {
-  constructor(public options: { color: string }) {}
+  constructor(public options: { color: string }) { }
 }
 export class CircleStyle {
-  constructor(public options: { radius: number; fill: Fill; stroke: Stroke }) {}
+  constructor(public options: { radius: number; fill: Fill; stroke: Stroke }) { }
 }
 export class Icon extends Observable {
   constructor(
@@ -74,7 +74,7 @@ export class Icon extends Observable {
 export class Style {
   constructor(
     public options: { image?: Icon | CircleStyle; stroke?: Stroke },
-  ) {}
+  ) { }
 }
 export class Feature extends Observable {
   private props: Record<string, any>;
@@ -155,9 +155,9 @@ export class VectorSource {
   }
 }
 export class VectorLayer {
-  constructor(public options: { source: VectorSource }) {}
+  constructor(public options: { source: VectorSource }) { }
 }
-export class FullScreen {}
+export class FullScreen { }
 class Controls {
   fullScreen = false;
   extend(controls: unknown[]) {
@@ -173,7 +173,7 @@ export class View {
   owner?: Map;
   constructor(
     public options: { center: number[]; zoom: number; maxZoom?: number },
-  ) {}
+  ) { }
   animate(options: { center?: number[]; zoom?: number; duration?: number }) {
     if (options.center) this.options.center = options.center;
     if (options.zoom !== undefined) this.options.zoom = options.zoom;
@@ -191,7 +191,7 @@ export class Overlay {
       positioning?: string;
       offset?: number[];
     },
-  ) {}
+  ) { }
   getElement() {
     return this.options.element;
   }
@@ -252,6 +252,7 @@ type Rendered = {
   style?: Style;
   coordinate?: number[];
   detach: () => void;
+  badge?: HTMLDivElement;
 };
 
 export class Map {
@@ -305,11 +306,11 @@ export class Map {
           level: kakaoLevel(options.view.options.zoom),
           mapTypeId: sdk.MapTypeId.ROADMAP,
         });
-        this.native.addControl(new sdk.ZoomControl(), sdk.ControlPosition.LEFT);
         this.native.addControl(
-          new sdk.MapTypeControl(),
-          sdk.ControlPosition.BOTTOMLEFT,
+          new sdk.ZoomControl(),
+          sdk.ControlPosition.BOTTOMRIGHT,
         );
+        this.addMapTypeControl();
         this.layers.forEach((layer, index) =>
           layer.options.source
             .getFeatures()
@@ -343,8 +344,8 @@ export class Map {
       if (!item.element || !item.native?.getMap()) continue;
       const bounds = (item.image ?? item.element).getBoundingClientRect();
       if (bounds.width > 0 && bounds.height > 0 &&
-          event.clientX >= bounds.left && event.clientX <= bounds.right &&
-          event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
+        event.clientX >= bounds.left && event.clientX <= bounds.right &&
+        event.clientY >= bounds.top && event.clientY <= bounds.bottom) {
         this.emit(feature, (feature.getGeometry() as Point).getCoordinates());
         return;
       }
@@ -355,12 +356,61 @@ export class Map {
     this.sdk.event.addListener(this.native, name, fn);
     this.nativeEvents.push({ name, fn });
   }
+  private addMapTypeControl() {
+    const wrap = document.createElement("div");
+    wrap.style.cssText =
+      "position:absolute;left:10px;top:10px;z-index:10;display:inline-flex;overflow:hidden;background:#ffffff;border:1px solid #d1d5db;border-radius:6px;box-shadow:0 1px 3px rgba(0,0,0,0.12);";
+
+    const roadmapBtn = document.createElement("button");
+    roadmapBtn.type = "button";
+    roadmapBtn.textContent = "지도";
+
+    const skyviewBtn = document.createElement("button");
+    skyviewBtn.type = "button";
+    skyviewBtn.textContent = "스카이뷰";
+
+    const applyButtonStyle = (btn: HTMLButtonElement, active: boolean, withDivider: boolean) => {
+      btn.style.cssText = [
+        "height:30px",
+        "padding:0 10px",
+        "font-size:12px",
+        "font-weight:500",
+        "border:none",
+        withDivider ? "border-right:1px solid #d1d5db" : "",
+        "cursor:pointer",
+        active ? "background:#2563eb;color:#ffffff" : "background:#ffffff;color:#374151",
+      ]
+        .filter(Boolean)
+        .join(";");
+    };
+
+    const setType = (mode: "roadmap" | "skyview") => {
+      if (!this.native || !this.sdk) return;
+      this.native.setMapTypeId(
+        mode === "roadmap"
+          ? this.sdk.MapTypeId.ROADMAP
+          : this.sdk.MapTypeId.HYBRID,
+      );
+      applyButtonStyle(roadmapBtn, mode === "roadmap", true);
+      applyButtonStyle(skyviewBtn, mode === "skyview", false);
+    };
+
+    roadmapBtn.onclick = () => setType("roadmap");
+    skyviewBtn.onclick = () => setType("skyview");
+    applyButtonStyle(roadmapBtn, true, true);
+    applyButtonStyle(skyviewBtn, false, false);
+
+    wrap.appendChild(roadmapBtn);
+    wrap.appendChild(skyviewBtn);
+    this.container.appendChild(wrap);
+    this.extras.push(wrap);
+  }
   private addFullScreen() {
     const button = document.createElement("button");
     button.type = "button";
     button.textContent = "전체화면";
     button.style.cssText =
-      "position:absolute;left:8px;top:8px;z-index:10;background:white;border:1px solid #ccc;border-radius:4px;padding:6px;font-size:12px;";
+      "position:absolute;left:10px;top:48px;z-index:10;height:32px;padding:0 12px;background:#ffffff;color:#374151;border:1px solid #d1d5db;border-radius:6px;font-size:12px;font-weight:500;cursor:pointer;box-shadow:0 1px 3px rgba(0,0,0,0.12);";
     button.onclick = () => {
       if (document.fullscreenElement) void document.exitFullscreen();
       else void this.container.requestFullscreen().catch(() => undefined);
@@ -460,6 +510,7 @@ export class Map {
       }
       return;
     }
+
     const coordinate = geometry.getCoordinates();
     if (!validCoordinate(coordinate)) {
       item.native?.setMap(null);
@@ -471,8 +522,8 @@ export class Map {
       item.native = new this.sdk.CustomOverlay({
         content: item.element,
         position: latLng(this.sdk, coordinate),
-        xAnchor: 0.5,
-        yAnchor: 1,
+        xAnchor: 0,
+        yAnchor: 0,
         zIndex: 100 + layer,
       });
     }
@@ -488,6 +539,7 @@ export class Map {
         item.element.replaceChildren();
         item.image = undefined;
         item.element.style.cssText = "position:relative;cursor:pointer;";
+        item.badge = undefined;
       }
       item.style = style;
       if (image instanceof Icon) {
@@ -505,9 +557,7 @@ export class Map {
           img.style.width = `${width}px`;
           img.style.height = `${height}px`;
           const anchor = currentImage.options.anchor ?? [0.5, 1];
-          item.element!.style.transform = `translate(${(0.5 - anchor[0]) * width}px, ${(1 - anchor[1]) * height}px)`;
-          // Kakao computes the anchor from DOM dimensions. Recompute after
-          // the image loads instead of retaining the initial zero-size anchor.
+          item.element!.style.transform = `translate(${-anchor[0] * 100}%, ${-anchor[1] * 100}%)`;
           const point = feature.getGeometry();
           if (width > 0 && height > 0 && point instanceof Point)
             item.native.setPosition(latLng(this.sdk, point.getCoordinates()));
@@ -523,11 +573,36 @@ export class Map {
         if (img.complete) size();
       } else if (image instanceof CircleStyle) {
         const { radius, fill, stroke } = image.options;
-        item.element.style.cssText += `width:${radius * 2}px;height:${radius * 2}px;border-radius:50%;background:${fill.options.color};border:${stroke.options.width}px solid ${stroke.options.color};transform:translateY(50%);`;
+        item.element.style.cssText += `width:${radius * 2}px;height:${radius * 2}px;border-radius:50%;background:${fill.options.color};border:${stroke.options.width}px solid ${stroke.options.color};transform:translate(-50%,-50%);`;
       }
     }
     if (image instanceof Icon && item.image)
       item.image.style.transform = `rotate(${image.options.rotation ?? 0}rad)`;
+    const statusBadge = feature.get("status_badge");
+    if (typeof statusBadge === "string" && statusBadge.length > 0) {
+      const badgeVariant =
+        feature.get("status_badge_variant") === "end" ? "end" : "start";
+      if (!item.badge) {
+        const badge = document.createElement("div");
+        badge.style.cssText =
+          "position:absolute;bottom:100%;left:50%;transform:translate(-50%,-6px);padding:2px 8px;border-radius:9999px;color:#ffffff;font-size:11px;font-weight:700;line-height:1.4;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.22);border:1px solid transparent;pointer-events:none;";
+        item.element.appendChild(badge);
+        item.badge = badge;
+      }
+      if (item.badge.dataset.variant !== badgeVariant) {
+        item.badge.dataset.variant = badgeVariant;
+        item.badge.style.background =
+          badgeVariant === "end" ? "#e11d48" : "#059669";
+        item.badge.style.borderColor =
+          badgeVariant === "end" ? "#fda4af" : "#6ee7b7";
+      }
+      if (item.badge.textContent !== statusBadge) {
+        item.badge.textContent = statusBadge;
+      }
+    } else if (item.badge) {
+      item.badge.remove();
+      item.badge = undefined;
+    }
     if (!item.coordinate || coordinate[0] !== item.coordinate[0] || coordinate[1] !== item.coordinate[1]) {
       item.native.setPosition(latLng(this.sdk, coordinate));
       item.coordinate = coordinate.slice();
