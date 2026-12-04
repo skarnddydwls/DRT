@@ -12,6 +12,22 @@ import { routeColumnDefs } from "@/features/route/columnDefs";
 import { defaultFilters, routeFields } from "@/features/route/fieldconfig";
 import type { RouteFilters, RouteRow } from "@/types/route";
 
+const routeNameCollator = new Intl.Collator("ko", { numeric: true });
+
+function sortRoutesByNameAsc(routes: RouteRow[]): RouteRow[] {
+  return [...routes].sort((a, b) => {
+    const nameCompare = routeNameCollator.compare(
+      String(a?.route_nm ?? ""),
+      String(b?.route_nm ?? "")
+    );
+    if (nameCompare !== 0) return nameCompare;
+    return routeNameCollator.compare(
+      String(a?.route_id ?? ""),
+      String(b?.route_id ?? "")
+    );
+  });
+}
+
 export default function RoutePage() {
   const gridRef = useRef(null);
 
@@ -32,7 +48,7 @@ export default function RoutePage() {
     setLoading(true);
     try {
       const response = await getRouteList(searchFilters);
-      setAllRows(response.routes);
+      setAllRows(sortRoutesByNameAsc(response.routes ?? []));
     } catch (error) {
       console.error("Failed to fetch route list:", error);
       setMessage("노선 목록을 불러오지 못했습니다.");
